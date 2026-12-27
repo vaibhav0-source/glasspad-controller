@@ -506,11 +506,11 @@ private fun AddControlSheet(
                 GlassPillButton(text = "CLOSE", subtle = true, onClick = onClose)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                GlassPillButton("BUTTON", GlassIcon.ATTACK_STRIKE, accent, onClick = { onPick(ControlKind.BUTTON) })
-                GlassPillButton("COMBO PILL", GlassIcon.COMBO_FINISHER, accent, onClick = { onPick(ControlKind.COMBO) })
-                GlassPillButton("STICK", GlassIcon.STICK_NUB, accent, onClick = { onPick(ControlKind.STICK_LEFT) })
-                GlassPillButton("SLIDER", GlassIcon.THROTTLE_BARS, accent, onClick = { onPick(ControlKind.SLIDER_Y) })
-                GlassPillButton("D-PAD", GlassIcon.DPAD_CROSS, accent, onClick = { onPick(ControlKind.DPAD) })
+                GlassPillButton(text = "BUTTON", icon = GlassIcon.ATTACK_STRIKE, accent = accent, onClick = { onPick(ControlKind.BUTTON) })
+                GlassPillButton(text = "COMBO PILL", icon = GlassIcon.COMBO_FINISHER, accent = accent, onClick = { onPick(ControlKind.COMBO) })
+                GlassPillButton(text = "STICK", icon = GlassIcon.STICK_NUB, accent = accent, onClick = { onPick(ControlKind.STICK_LEFT) })
+                GlassPillButton(text = "SLIDER", icon = GlassIcon.THROTTLE_BARS, accent = accent, onClick = { onPick(ControlKind.SLIDER_Y) })
+                GlassPillButton(text = "D-PAD", icon = GlassIcon.DPAD_CROSS, accent = accent, onClick = { onPick(ControlKind.DPAD) })
             }
         }
     }
