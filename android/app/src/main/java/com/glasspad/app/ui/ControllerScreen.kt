@@ -6,7 +6,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
-import androidx.compose.animation.animateColorAsState
+import android.view.WindowInsets
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -29,94 +29,89 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.viewinterop.AndroidView
+import com.glasspad.app.data.ControlKind
+import com.glasspad.app.data.ControlStyle
+import com.glasspad.app.data.LayoutProfile
+import com.glasspad.app.input.ActiveLayout
 import com.glasspad.app.input.BezelEdge
 import com.glasspad.app.input.Buttons
 import com.glasspad.app.input.ControllerState
-import com.glasspad.app.input.GameProfile
 import com.glasspad.app.input.GtaMode
-import com.glasspad.app.input.LayoutZones
 import com.glasspad.app.input.MultiTouchDispatcher
-import com.glasspad.app.input.ZoneId
+import kotlin.math.abs
 
 @Composable
 fun ControllerScreen(
+    profile: LayoutProfile,
     state: ControllerState,
-    layout: LayoutZones,
+    layout: ActiveLayout,
     dispatcher: MultiTouchDispatcher,
+    onBackHome: () -> Unit,
     onGyroStateChanged: (Boolean) -> Unit,
 ) {
     val textMeasurer = rememberTextMeasurer()
     val painter = remember(textMeasurer) { GlassPainter(textMeasurer) }
     val density = LocalDensity.current.density
 
-    var activeProfile by remember { mutableStateOf(state.profile) }
-    var activeGtaMode by remember { mutableStateOf(state.gtaMode) }
-    var gyroEnabled by remember { mutableStateOf(state.gyroEnabled) }
+    var activeGtaMode by remember(profile.id) { mutableStateOf(state.gtaMode) }
+    var gyroEnabled by remember(profile.id) { mutableStateOf(state.gyroEnabled) }
 
-    LaunchedEffect(state) {
-        state.onProfileChanged = { next ->
-            activeProfile = next
-            onGyroStateChanged(state.gyroEnabled && next == GameProfile.VINEWOOD_DUSK && state.gtaMode == GtaMode.DRIVING)
-        }
+    LaunchedEffect(profile.id) {
+        state.onHomeRequested = onBackHome
         state.onGtaModeChanged = { next ->
             activeGtaMode = next
-            onGyroStateChanged(state.gyroEnabled && state.profile == GameProfile.VINEWOOD_DUSK && next == GtaMode.DRIVING)
+            onGyroStateChanged(state.gyroEnabled && profile.hasSubModes && next == GtaMode.DRIVING)
         }
         state.onGyroToggled = { enabled ->
             gyroEnabled = enabled
-            onGyroStateChanged(enabled && state.profile == GameProfile.VINEWOOD_DUSK && state.gtaMode == GtaMode.DRIVING)
+            onGyroStateChanged(enabled && profile.hasSubModes && state.gtaMode == GtaMode.DRIVING)
         }
     }
 
-    // Smooth morph transitions between profiles and GTA On Foot <-> Driving.
-    val profileTarget = if (activeProfile == GameProfile.QUEENS_CRIMSON) 0f else 1f
-    val profileProgress by animateFloatAsState(
-        targetValue = profileTarget,
-        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
-        label = "profileMorph",
-    )
-
-    val driveTarget = if (activeGtaMode == GtaMode.DRIVING) 1f else 0f
+    val driveTarget = if (profile.hasSubModes && activeGtaMode == GtaMode.DRIVING) 1f else 0f
     val driveProgress by animateFloatAsState(
         targetValue = driveTarget,
         animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
         label = "gtaModeMorph",
     )
 
-    val primaryColor by animateColorAsState(
-        targetValue = ObsidianTheme.primaryFor(activeProfile),
-        animationSpec = tween(durationMillis = 280),
-        label = "primaryAccent",
-    )
-    val secondaryColor by animateColorAsState(
-        targetValue = ObsidianTheme.secondaryFor(activeProfile),
-        animationSpec = tween(durationMillis = 280),
-        label = "secondaryAccent",
-    )
+    val primaryColor = ObsidianTheme.primaryFor(profile.themeKey)
+    val secondaryColor = ObsidianTheme.secondaryFor(profile.themeKey)
 
-    // Frame clock that only ticks while a bezel glow pulse is fading out (zero idle OLED drain).
-    val pulseTick = remember { mutableLongStateOf(0L) }
+    // Frame clock running only while bezel pulses fade or 3D keycap springs settle (zero idle OLED drain)
+    val animTick = remember { mutableLongStateOf(0L) }
     val version = state.version.longValue
     LaunchedEffect(version) {
-        val now = SystemClock.uptimeMillis()
-        var active = false
-        for (i in 0 until BezelEdge.COUNT) {
-            if (now - state.edgePulseMs[i] < 360L) {
-                active = true
-                break
-            }
-        }
-        while (active) {
-            withFrameNanos {
-                val t = SystemClock.uptimeMillis()
-                pulseTick.longValue = t
-                active = false
+        var keepTicking = true
+        var lastNanos = 0L
+        while (keepTicking) {
+            withFrameNanos { nanos ->
+                val dt = if (lastNanos == 0L) 0.016f else ((nanos - lastNanos) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
+                lastNanos = nanos
+                val now = SystemClock.uptimeMillis()
+                var active = false
+
                 for (i in 0 until BezelEdge.COUNT) {
-                    if (t - state.edgePulseMs[i] < 360L) {
+                    if (now - state.edgePulseMs[i] < 360L) {
                         active = true
                         break
                     }
                 }
+                for (i in 0 until layout.zoneCount) {
+                    val target = if (state.zonePressed[i]) 1f else 0f
+                    val cur = state.zonePressAnim[i]
+                    val diff = target - cur
+                    if (abs(diff) > 0.015f) {
+                        val speed = if (target > cur) 26f else 18f
+                        state.zonePressAnim[i] = (cur + diff * (speed * dt).coerceAtMost(1f)).coerceIn(0f, 1f)
+                        active = true
+                    } else {
+                        state.zonePressAnim[i] = target
+                    }
+                }
+
+                animTick.longValue = now
+                keepTicking = active
             }
         }
     }
@@ -127,16 +122,17 @@ fun ControllerScreen(
             .background(ObsidianTheme.OledBlack),
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            // Read monotonic counters strictly in draw phase so touch moves skip recomposition.
             @Suppress("UNUSED_VARIABLE")
             val v = state.version.longValue
-            val nowMs = pulseTick.longValue.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+            val nowMs = animTick.longValue.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+            val depth3d = state.settings.depth3d
 
-            if (layout.width <= 0f || layout.height <= 0f) {
-                layout.compute(size.width, size.height, density)
+            if (layout.width <= 0f || layout.height <= 0f || layout.currentProfile?.id != profile.id) {
+                layout.compute(profile, size.width, size.height, density)
+                layout.rebuildHitOrder(activeGtaMode)
             }
 
-            // 1. Subtle bezel-edge glow pulse on press
+            // 1. Subtle bezel-edge glow pulse
             painter.drawBezelPulses(
                 scope = this,
                 nowMs = nowMs,
@@ -144,65 +140,138 @@ fun ControllerScreen(
                 pulseTone = state.edgePulseTone,
                 primary = primaryColor,
                 secondary = secondaryColor,
+                intensity = state.settings.bezelGlowIntensity,
             )
 
-            // 2. Game layout layers with smooth morphing
-            val crimsonAlpha = 1f - profileProgress
-            val vinewoodAlpha = profileProgress
+            // 2. Render all active controls (with smooth On Foot <-> Driving morph for GTA V)
+            for (i in 0 until layout.zoneCount) {
+                val z = layout.zones[i]
+                if (!z.active) continue
 
-            if (crimsonAlpha > 0.01f) {
-                val s = 0.96f + 0.04f * crimsonAlpha
+                val alpha: Float
+                val shiftY: Float
+                if (profile.hasSubModes && z.modeGroup == 1) {
+                    alpha = 1f - driveProgress
+                    shiftY = -10f * density * driveProgress
+                } else if (profile.hasSubModes && z.modeGroup == 2) {
+                    alpha = driveProgress
+                    shiftY = 10f * density * (1f - driveProgress)
+                } else {
+                    alpha = 1f
+                    shiftY = 0f
+                }
+                if (alpha <= 0.01f) continue
+
+                val accent = ObsidianTheme.accentForTone(profile.themeKey, z.tone)
+                val press = state.zonePressAnim[i]
+
                 withTransform({
-                    scale(s, s, pivot = Offset(size.width * 0.5f, size.height * 0.55f))
+                    if (shiftY != 0f) translate(left = 0f, top = shiftY)
                 }) {
-                    drawQueensCrimson(painter, state, layout, crimsonAlpha)
+                    when (z.kind) {
+                        ControlKind.BUTTON,
+                        ControlKind.COMBO -> {
+                            if (z.style == ControlStyle.PILL || z.inTopBar) {
+                                painter.drawPill(this, z, accent, press, alpha, depth3d)
+                            } else {
+                                painter.drawActionPad(this, z, accent, press, alpha, depth3d)
+                            }
+                        }
+
+                        ControlKind.SLIDER_Y -> {
+                            painter.drawVerticalSlider(
+                                scope = this,
+                                z = z,
+                                accent = accent,
+                                value = state.zoneValue[i],
+                                press = press,
+                                alpha = alpha,
+                                depth3d = depth3d,
+                                cruiseLocked = z.cruiseNotch && state.cruiseLocked,
+                            )
+                        }
+
+                        ControlKind.STEER_BAR -> {
+                            painter.drawSteerBar(
+                                scope = this,
+                                z = z,
+                                accent = accent,
+                                secondary = secondaryColor,
+                                steerValue = state.steer,
+                                touchActive = state.steerTouchActive,
+                                gyroEnabled = gyroEnabled,
+                                gyroL = layout.gyroLeft,
+                                gyroT = layout.gyroTop,
+                                gyroR = layout.gyroRight,
+                                gyroB = layout.gyroBottom,
+                                alpha = alpha,
+                                depth3d = depth3d,
+                            )
+                        }
+
+                        ControlKind.STICK_LEFT -> {
+                            val active = state.moveActive && state.moveZoneIndex == i
+                            painter.drawStick(
+                                scope = this,
+                                z = z,
+                                accent = accent,
+                                active = active,
+                                originX = state.moveOriginX,
+                                originY = state.moveOriginY,
+                                thumbX = state.moveThumbX,
+                                thumbY = state.moveThumbY,
+                                alpha = alpha,
+                                depth3d = depth3d,
+                            )
+                        }
+
+                        ControlKind.STICK_RIGHT -> {
+                            val active = state.lookActive && state.lookZoneIndex == i
+                            painter.drawStick(
+                                scope = this,
+                                z = z,
+                                accent = accent,
+                                active = active,
+                                originX = state.lookOriginX,
+                                originY = state.lookOriginY,
+                                thumbX = state.lookThumbX,
+                                thumbY = state.lookThumbY,
+                                alpha = alpha,
+                                depth3d = depth3d,
+                            )
+                        }
+
+                        ControlKind.DPAD -> {
+                            painter.drawDpad(this, z, accent, state.zoneDpadMask[i], press, alpha, depth3d)
+                        }
+
+                        ControlKind.TOUCHPAD -> {
+                            painter.drawTouchpad(this, z, accent, press, alpha, depth3d)
+                        }
+                    }
                 }
             }
 
-            if (vinewoodAlpha > 0.01f) {
-                val footAlpha = vinewoodAlpha * (1f - driveProgress)
-                val drvAlpha = vinewoodAlpha * driveProgress
-                if (footAlpha > 0.01f) {
-                    val shiftY = -12f * density * driveProgress
-                    withTransform({
-                        translate(left = 0f, top = shiftY)
-                        val s = 0.96f + 0.04f * (1f - driveProgress)
-                        scale(s, s, pivot = Offset(size.width * 0.5f, size.height * 0.55f))
-                    }) {
-                        drawVinewoodOnFoot(painter, state, layout, footAlpha)
-                    }
-                }
-                if (drvAlpha > 0.01f) {
-                    val shiftY = 12f * density * (1f - driveProgress)
-                    withTransform({
-                        translate(left = 0f, top = shiftY)
-                        val s = 0.96f + 0.04f * driveProgress
-                        scale(s, s, pivot = Offset(size.width * 0.5f, size.height * 0.55f))
-                    }) {
-                        drawVinewoodDriving(painter, state, layout, drvAlpha, gyroEnabled)
-                    }
-                }
-            }
-
-            // 3. Shared top bar: Profile switcher pill, Vinewood mode toggle, DEMO status pill
-            drawTopChrome(
+            // 3. Top Chrome: Low-opacity ‹ HOME pill, GTA V ON FOOT/DRIVING morph pill, DEMO pill
+            drawGameplayChrome(
                 painter = painter,
                 state = state,
                 layout = layout,
                 primary = primaryColor,
                 secondary = secondaryColor,
-                vinewoodAlpha = vinewoodAlpha,
+                hasSubModes = profile.hasSubModes,
                 driveProgress = driveProgress,
+                depth3d = depth3d,
             )
 
-            // 4. Subtle hardware LB / RB indicators when Volume Up / Down are held
+            // 4. Subtle hardware LB / RB indicators when Volume Up / Down are pressed
             val hwMask = state.hardwareButtonsMask
             if ((hwMask and Buttons.LB) != 0) {
                 painter.drawTextCentered(
                     scope = this,
-                    text = "LB",
-                    cx = layout.get(ZoneId.PROFILE_SWITCH).left + 14f * density,
-                    cy = layout.get(ZoneId.PROFILE_SWITCH).bottom + 10f * density,
+                    text = if (profile.themeKey == com.glasspad.app.data.ThemeKey.DUALSENSE) "L1" else "LB",
+                    cx = layout.homeLeft + 14f * density,
+                    cy = layout.homeBottom + 10f * density,
                     style = ObsidianTheme.PillStyle,
                     styleTag = 5,
                     color = primaryColor,
@@ -211,16 +280,16 @@ fun ControllerScreen(
             if ((hwMask and Buttons.RB) != 0) {
                 painter.drawTextCentered(
                     scope = this,
-                    text = "RB",
-                    cx = layout.demoPillRight - 14f * density,
-                    cy = layout.demoPillBottom + 10f * density,
+                    text = if (profile.themeKey == com.glasspad.app.data.ThemeKey.DUALSENSE) "R1" else "RB",
+                    cx = layout.demoRight - 14f * density,
+                    cy = layout.demoBottom + 10f * density,
                     style = ObsidianTheme.PillStyle,
                     styleTag = 5,
                     color = secondaryColor,
                 )
             }
 
-            // 5. Minimal offline DEMO active-input readout along bottom center
+            // 5. Minimal offline DEMO active-input telemetry whisper along bottom center
             val summary = state.buildActiveSummary()
             if (summary.isNotEmpty()) {
                 painter.drawTelemetry(
@@ -233,307 +302,111 @@ fun ControllerScreen(
             }
         }
 
-        // Raw MotionEvent overlay for true zero-allocation 5+ finger multi-touch
+        // Raw MotionEvent overlay for zero-allocation 5+ finger multi-touch
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
-                RawMultiTouchView(context, layout, dispatcher, density)
+                RawMultiTouchView(context, profile, state, layout, dispatcher, density)
+            },
+            update = { view ->
+                view.updateProfile(profile)
             },
         )
     }
 }
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawTopChrome(
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawGameplayChrome(
     painter: GlassPainter,
     state: ControllerState,
-    layout: LayoutZones,
+    layout: ActiveLayout,
     primary: Color,
     secondary: Color,
-    vinewoodAlpha: Float,
+    hasSubModes: Boolean,
     driveProgress: Float,
+    depth3d: Float,
 ) {
-    // Profile switcher pill (top-left)
-    val sw = layout.get(ZoneId.PROFILE_SWITCH)
-    val swRadius = sw.height * 0.5f
-    painter.drawGlassSurface(this, sw.left, sw.top, sw.right, sw.bottom, swRadius, primary, state.zonePressed[ZoneId.PROFILE_SWITCH], 1f)
-    drawCircle(primary, 3.6f * density, Offset(sw.left + 14f * density, sw.centerY))
-    val profileTitle = if (state.profile == GameProfile.QUEENS_CRIMSON) "CRIMSON" else "VINEWOOD"
-    painter.drawTextCentered(
+    // Low-opacity ‹ HOME pill (top-left)
+    val homeAlpha = if (state.homePressed) 0.95f else 0.56f
+    val homeH = layout.homeBottom - layout.homeTop
+    painter.drawProjectedKeycap(
         scope = this,
-        text = profileTitle,
-        cx = sw.centerX + 5f * density,
-        cy = sw.centerY,
-        style = ObsidianTheme.PillStyle,
-        styleTag = 4,
-        color = ObsidianTheme.TextPrimary.copy(alpha = 0.92f),
-    )
-
-    // Vinewood Dusk On Foot / Driving segmented toggle pill (top-center)
-    if (vinewoodAlpha > 0.01f) {
-        val tg = layout.get(ZoneId.GTA_MODE_TOGGLE)
-        val tgRadius = tg.height * 0.5f
-        painter.drawGlassSurface(this, tg.left, tg.top, tg.right, tg.bottom, tgRadius, secondary, false, vinewoodAlpha)
-        val pad = 3f * density
-        val thumbW = (tg.width - pad * 2f) * 0.5f
-        val thumbL = tg.left + pad + thumbW * driveProgress
-        painter.drawGlassSurface(
+        l = layout.homeLeft, t = layout.homeTop, r = layout.homeRight, b = layout.homeBottom,
+        radius = homeH * 0.5f,
+        accent = Color.White,
+        press = if (state.homePressed) 1f else 0f,
+        alpha = homeAlpha,
+        depth3d = depth3d * 0.55f,
+        maxSkirtDp = 2.0f,
+    ) { _, _, _, cy ->
+        painter.iconDrawer.draw(
             scope = this,
-            l = thumbL,
-            t = tg.top + pad,
-            r = thumbL + thumbW,
-            b = tg.bottom - pad,
-            radius = (tg.height - pad * 2f) * 0.5f,
-            accent = if (driveProgress > 0.5f) secondary else primary,
-            pressed = true,
-            alpha = vinewoodAlpha * 0.92f,
+            icon = GlassIcon.BACK_CHEVRON,
+            cx = layout.homeLeft + 13f * density,
+            cy = cy,
+            iconSizePx = 13f * density,
+            color = ObsidianTheme.TextPrimary.copy(alpha = 0.90f),
         )
         painter.drawTextCentered(
             scope = this,
-            text = "ON FOOT",
-            cx = tg.left + tg.width * 0.25f,
-            cy = tg.centerY,
+            text = "HOME",
+            cx = (layout.homeLeft + layout.homeRight) * 0.5f + 6f * density,
+            cy = cy,
             style = ObsidianTheme.SubLabelStyle,
-            styleTag = 7,
-            color = (if (driveProgress < 0.5f) ObsidianTheme.TextPrimary else ObsidianTheme.TextMuted).copy(alpha = vinewoodAlpha * (if (driveProgress < 0.5f) 0.98f else 0.65f)),
-        )
-        painter.drawTextCentered(
-            scope = this,
-            text = "DRIVING",
-            cx = tg.left + tg.width * 0.75f,
-            cy = tg.centerY,
-            style = ObsidianTheme.SubLabelStyle,
-            styleTag = 7,
-            color = (if (driveProgress >= 0.5f) ObsidianTheme.TextPrimary else ObsidianTheme.TextMuted).copy(alpha = vinewoodAlpha * (if (driveProgress >= 0.5f) 0.98f else 0.65f)),
+            styleTag = 1,
+            color = ObsidianTheme.TextPrimary.copy(alpha = 0.92f),
         )
     }
 
-    // Compact top-right DEMO status pill
-    val dl = layout.demoPillLeft
-    val dt = layout.demoPillTop
-    val dr = layout.demoPillRight
-    val db = layout.demoPillBottom
-    val dRadius = (db - dt) * 0.5f
-    painter.drawGlassSurface(this, dl, dt, dr, db, dRadius, secondary, false, 1f)
-    drawCircle(secondary.copy(alpha = 0.92f), 3.0f * density, Offset(dl + 13f * density, (dt + db) * 0.5f))
-    painter.drawTextCentered(
-        scope = this,
-        text = "DEMO",
-        cx = (dl + dr) * 0.5f + 5f * density,
-        cy = (dt + db) * 0.5f,
-        style = ObsidianTheme.PillStyle,
-        styleTag = 4,
-        color = ObsidianTheme.TextPrimary.copy(alpha = 0.88f),
-    )
+    // GTA V top-center ON FOOT / DRIVING morph pill
+    if (hasSubModes) {
+        val ml = layout.modeLeft
+        val mt = layout.modeTop
+        val mr = layout.modeRight
+        val mb = layout.modeBottom
+        val mh = mb - mt
+        val mw = mr - ml
+        painter.drawProjectedKeycap(this, ml, mt, mr, mb, mh * 0.5f, secondary, 0f, 0.94f, depth3d * 0.65f, maxSkirtDp = 2.2f) { capT, capB, _, cy ->
+            val pad = 3f * density
+            val thumbW = (mw - pad * 2f) * 0.5f
+            val thumbL = ml + pad + thumbW * driveProgress
+            painter.drawProjectedKeycap(
+                scope = this,
+                l = thumbL, t = capT + pad, r = thumbL + thumbW, b = capB - pad,
+                radius = (capB - capT - pad * 2f) * 0.5f,
+                accent = if (driveProgress > 0.5f) secondary else primary,
+                press = 0.85f,
+                alpha = 0.95f,
+                depth3d = 0f,
+            )
+            painter.drawTextCentered(
+                this, "ON FOOT", ml + mw * 0.25f, cy, ObsidianTheme.SubLabelStyle, 7,
+                (if (driveProgress < 0.5f) ObsidianTheme.TextPrimary else ObsidianTheme.TextMuted).copy(alpha = if (driveProgress < 0.5f) 0.98f else 0.62f),
+            )
+            painter.drawTextCentered(
+                this, "DRIVING", ml + mw * 0.75f, cy, ObsidianTheme.SubLabelStyle, 7,
+                (if (driveProgress >= 0.5f) ObsidianTheme.TextPrimary else ObsidianTheme.TextMuted).copy(alpha = if (driveProgress >= 0.5f) 0.98f else 0.62f),
+            )
+        }
+    }
+
+    // Compact top-right DEMO pill
+    val dl = layout.demoLeft
+    val dt = layout.demoTop
+    val dr = layout.demoRight
+    val db = layout.demoBottom
+    val dh = db - dt
+    painter.drawProjectedKeycap(this, dl, dt, dr, db, dh * 0.5f, secondary, 0f, 0.78f, depth3d * 0.45f, maxSkirtDp = 1.8f) { _, _, _, cy ->
+        drawCircle(secondary.copy(alpha = 0.90f), 2.8f * density, Offset(dl + 12f * density, cy))
+        painter.drawTextCentered(this, "DEMO", (dl + dr) * 0.5f + 5f * density, cy, ObsidianTheme.SubLabelStyle, 1, ObsidianTheme.TextPrimary.copy(alpha = 0.88f))
+    }
 }
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawQueensCrimson(
-    painter: GlassPainter,
-    state: ControllerState,
-    layout: LayoutZones,
-    alpha: Float,
-) {
-    val primary = ObsidianTheme.CrimsonPrimary
-    val secondary = ObsidianTheme.CrimsonSecondary
-
-    // Top utility strip: Scan (R3), Heal (Down), Camera (Up), Map, Pause
-    painter.drawPill(this, layout.get(ZoneId.SM_TOP_SCAN), GlassIcon.SCAN, secondary, state.zonePressed[ZoneId.SM_TOP_SCAN], alpha, compact = true)
-    painter.drawPill(this, layout.get(ZoneId.SM_TOP_HEAL), GlassIcon.HEAL, secondary, state.zonePressed[ZoneId.SM_TOP_HEAL], alpha, compact = true)
-    painter.drawPill(this, layout.get(ZoneId.SM_TOP_CAM), GlassIcon.CAMERA, Color.White, state.zonePressed[ZoneId.SM_TOP_CAM], alpha, compact = true)
-    painter.drawPill(this, layout.get(ZoneId.SM_TOP_MAP), GlassIcon.MAP, Color.White, state.zonePressed[ZoneId.SM_TOP_MAP], alpha, compact = true)
-    painter.drawPill(this, layout.get(ZoneId.SM_TOP_PAUSE), GlassIcon.PAUSE, Color.White, state.zonePressed[ZoneId.SM_TOP_PAUSE], alpha, compact = true)
-
-    // Left edge Aim (LT)
-    painter.drawVerticalSlider(
-        scope = this,
-        zone = layout.get(ZoneId.SM_LT_AIM),
-        icon = GlassIcon.AIM_RETICLE,
-        accent = secondary,
-        value = state.zoneValue[ZoneId.SM_LT_AIM],
-        pressed = state.zonePressed[ZoneId.SM_LT_AIM],
-        alpha = alpha,
-    )
-
-    // Left floating Move thumbstick + Perch/Dive (L3) pill
-    val moveZone = layout.get(ZoneId.SM_MOVE_PAD)
-    painter.drawFloatingPad(
-        scope = this,
-        zone = moveZone,
-        icon = GlassIcon.LOOK,
-        accent = primary,
-        active = state.moveActive,
-        originX = state.moveOriginX,
-        originY = state.moveOriginY,
-        thumbX = state.moveThumbX,
-        thumbY = state.moveThumbY,
-        radius = layout.stickRadius,
-        restCx = moveZone.left + moveZone.width * 0.42f,
-        restCy = moveZone.top + moveZone.height * 0.54f,
-        alpha = alpha,
-    )
-    painter.drawPill(this, layout.get(ZoneId.SM_L3), GlassIcon.PERCH, secondary, state.zonePressed[ZoneId.SM_L3], alpha)
-
-    // Right edge Shoot / Gadget Wheel (RB) + tall Swing / Sprint (RT) slider
-    painter.drawPill(this, layout.get(ZoneId.SM_RB_GADGET), GlassIcon.GADGET_WHEEL, secondary, state.zonePressed[ZoneId.SM_RB_GADGET], alpha)
-    painter.drawVerticalSlider(
-        scope = this,
-        zone = layout.get(ZoneId.SM_RT_SWING),
-        icon = GlassIcon.WEB_SWING_ARC,
-        accent = primary,
-        value = state.zoneValue[ZoneId.SM_RT_SWING],
-        pressed = state.zonePressed[ZoneId.SM_RT_SWING],
-        alpha = alpha,
-    )
-
-    // Combo pills above the arc
-    painter.drawPill(this, layout.get(ZoneId.SM_COMBO_FINISHER), GlassIcon.COMBO_FINISHER, primary, state.zonePressed[ZoneId.SM_COMBO_FINISHER], alpha)
-    painter.drawPill(this, layout.get(ZoneId.SM_COMBO_YANK), GlassIcon.COMBO_YANK, secondary, state.zonePressed[ZoneId.SM_COMBO_YANK], alpha)
-    painter.drawPill(this, layout.get(ZoneId.SM_COMBO_SUIT), GlassIcon.COMBO_SUIT, primary, state.zonePressed[ZoneId.SM_COMBO_SUIT], alpha)
-
-    // Right thumb arc: Large Attack (X), Jump/Web Zip (A), Dodge (B), Web Strike (Y)
-    painter.drawActionPad(this, layout.get(ZoneId.SM_X_ATTACK), GlassIcon.ATTACK_STRIKE, primary, state.zonePressed[ZoneId.SM_X_ATTACK], alpha, iconSizeDp = 24f)
-    painter.drawActionPad(this, layout.get(ZoneId.SM_A_JUMP), GlassIcon.WEB_ZIP, secondary, state.zonePressed[ZoneId.SM_A_JUMP], alpha, iconSizeDp = 20f)
-    painter.drawActionPad(this, layout.get(ZoneId.SM_B_DODGE), GlassIcon.DODGE_CHEVRON, primary, state.zonePressed[ZoneId.SM_B_DODGE], alpha, iconSizeDp = 20f)
-    painter.drawActionPad(this, layout.get(ZoneId.SM_Y_STRIKE), GlassIcon.WEB_STRIKE, secondary, state.zonePressed[ZoneId.SM_Y_STRIKE], alpha, iconSizeDp = 19f)
-}
-
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawVinewoodOnFoot(
-    painter: GlassPainter,
-    state: ControllerState,
-    layout: LayoutZones,
-    alpha: Float,
-) {
-    val primary = ObsidianTheme.VinewoodPrimary
-    val secondary = ObsidianTheme.VinewoodSecondary
-
-    // Left Weapon Wheel (LB) + Aim (LT) bar
-    painter.drawPill(this, layout.get(ZoneId.GTA_LB_WEAPON), GlassIcon.WEAPON_WHEEL, primary, state.zonePressed[ZoneId.GTA_LB_WEAPON], alpha)
-    painter.drawVerticalSlider(
-        scope = this,
-        zone = layout.get(ZoneId.GTA_LT_AIM),
-        icon = GlassIcon.AIM_RETICLE,
-        accent = primary,
-        value = state.zoneValue[ZoneId.GTA_LT_AIM],
-        pressed = state.zonePressed[ZoneId.GTA_LT_AIM],
-        alpha = alpha,
-    )
-
-    // Left floating Move thumbstick
-    val moveZone = layout.get(ZoneId.GTA_MOVE_PAD)
-    painter.drawFloatingPad(
-        scope = this,
-        zone = moveZone,
-        icon = GlassIcon.LOOK,
-        accent = primary,
-        active = state.moveActive,
-        originX = state.moveOriginX,
-        originY = state.moveOriginY,
-        thumbX = state.moveThumbX,
-        thumbY = state.moveThumbY,
-        radius = layout.stickRadius,
-        restCx = moveZone.centerX,
-        restCy = moveZone.top + moveZone.height * 0.56f,
-        alpha = alpha,
-    )
-
-    // Right Look pad (behind action cluster)
-    val lookZone = layout.get(ZoneId.GTA_LOOK_PAD)
-    painter.drawFloatingPad(
-        scope = this,
-        zone = lookZone,
-        icon = GlassIcon.LOOK,
-        accent = secondary,
-        active = state.lookActive,
-        originX = state.lookOriginX,
-        originY = state.lookOriginY,
-        thumbX = state.lookThumbX,
-        thumbY = state.lookThumbY,
-        radius = layout.lookRadius,
-        restCx = lookZone.left + lookZone.width * 0.24f,
-        restCy = lookZone.top + lookZone.height * 0.58f,
-        alpha = alpha,
-        showPadBounds = true,
-    )
-
-    // Special (L3+R3) + Cover (RB)
-    painter.drawPill(this, layout.get(ZoneId.GTA_COMBO_SPECIAL), GlassIcon.SPECIAL, primary, state.zonePressed[ZoneId.GTA_COMBO_SPECIAL], alpha)
-    painter.drawPill(this, layout.get(ZoneId.GTA_RB_COVER), GlassIcon.COVER, secondary, state.zonePressed[ZoneId.GTA_RB_COVER], alpha)
-
-    // Right action cluster
-    painter.drawActionPad(this, layout.get(ZoneId.GTA_A_SPRINT), GlassIcon.SPRINT, secondary, state.zonePressed[ZoneId.GTA_A_SPRINT], alpha, iconSizeDp = 21f)
-    painter.drawActionPad(this, layout.get(ZoneId.GTA_X_JUMP), GlassIcon.JUMP, primary, state.zonePressed[ZoneId.GTA_X_JUMP], alpha, iconSizeDp = 19f)
-    painter.drawActionPad(this, layout.get(ZoneId.GTA_B_RELOAD), GlassIcon.RELOAD, primary, state.zonePressed[ZoneId.GTA_B_RELOAD], alpha, iconSizeDp = 19f)
-    painter.drawActionPad(this, layout.get(ZoneId.GTA_Y_ENTER), GlassIcon.CAR_ENTER, secondary, state.zonePressed[ZoneId.GTA_Y_ENTER], alpha, iconSizeDp = 19f)
-}
-
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawVinewoodDriving(
-    painter: GlassPainter,
-    state: ControllerState,
-    layout: LayoutZones,
-    alpha: Float,
-    gyroEnabled: Boolean,
-) {
-    val primary = ObsidianTheme.VinewoodPrimary
-    val secondary = ObsidianTheme.VinewoodSecondary
-
-    // Left: Horn (L3) + Brake (LT) pedal
-    painter.drawPill(this, layout.get(ZoneId.DRV_L3_HORN), GlassIcon.HORN, primary, state.zonePressed[ZoneId.DRV_L3_HORN], alpha)
-    painter.drawVerticalSlider(
-        scope = this,
-        zone = layout.get(ZoneId.DRV_LT_BRAKE),
-        icon = GlassIcon.BRAKE_BARS,
-        accent = ObsidianTheme.BrakeHint,
-        value = state.zoneValue[ZoneId.DRV_LT_BRAKE],
-        pressed = state.zonePressed[ZoneId.DRV_LT_BRAKE],
-        alpha = alpha,
-    )
-
-    // Right: Exit Car (Y) + Gas (RT) slider with cruise-lock notch
-    painter.drawPill(this, layout.get(ZoneId.DRV_Y_EXIT), GlassIcon.CAR_EXIT, secondary, state.zonePressed[ZoneId.DRV_Y_EXIT], alpha)
-    painter.drawVerticalSlider(
-        scope = this,
-        zone = layout.get(ZoneId.DRV_RT_GAS),
-        icon = GlassIcon.THROTTLE_BARS,
-        accent = secondary,
-        value = state.zoneValue[ZoneId.DRV_RT_GAS],
-        pressed = state.zonePressed[ZoneId.DRV_RT_GAS],
-        alpha = alpha,
-        cruiseLocked = state.cruiseLocked,
-        showCruiseNotch = true,
-    )
-
-    // Center upper pills: Drive-By (LB+RB) + Handbrake (RB)
-    painter.drawPill(this, layout.get(ZoneId.DRV_COMBO_DRIVEBY), GlassIcon.DRIVE_BY, primary, state.zonePressed[ZoneId.DRV_COMBO_DRIVEBY], alpha)
-    painter.drawPill(this, layout.get(ZoneId.DRV_RB_HANDBRAKE), GlassIcon.HANDBRAKE, primary, state.zonePressed[ZoneId.DRV_RB_HANDBRAKE], alpha)
-
-    // Wide horizontal Steer bar + integrated Gyro toggle pill
-    painter.drawSteerBar(
-        scope = this,
-        zone = layout.get(ZoneId.DRV_STEER_BAR),
-        accent = primary,
-        steerValue = state.steer,
-        touchActive = state.steerTouchActive,
-        gyroEnabled = gyroEnabled,
-        alpha = alpha,
-    )
-    painter.drawPill(
-        scope = this,
-        zone = layout.get(ZoneId.DRV_GYRO_TOGGLE),
-        icon = GlassIcon.GYRO,
-        accent = secondary,
-        pressed = gyroEnabled,
-        alpha = alpha,
-        compact = true,
-    )
-}
-
-/**
- * Thin Android View sitting over the Canvas to deliver raw MotionEvents straight to
- * [MultiTouchDispatcher] with zero Compose pointer-pipeline allocation overhead.
- */
 @SuppressLint("ViewConstructor")
 private class RawMultiTouchView(
     context: Context,
-    private val layout: LayoutZones,
+    private var profile: LayoutProfile,
+    private val state: ControllerState,
+    private val layout: ActiveLayout,
     private val dispatcher: MultiTouchDispatcher,
     private val density: Float,
 ) : View(context) {
@@ -543,38 +416,42 @@ private class RawMultiTouchView(
         isLongClickable = false
     }
 
+    fun updateProfile(next: LayoutProfile) {
+        if (profile.id != next.id) {
+            profile = next
+            if (width > 0 && height > 0) {
+                recompute(rootWindowInsets)
+            }
+        }
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        recompute(rootWindowInsets)
+    }
+
+    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+        if (width > 0 && height > 0) {
+            recompute(insets)
+        }
+        return super.onApplyWindowInsets(insets)
+    }
+
+    private fun recompute(insets: WindowInsets?) {
         var insetL = 0f
         var insetT = 0f
         var insetR = 0f
         var insetB = 0f
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            rootWindowInsets?.displayCutout?.let { cutout ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && insets != null) {
+            insets.displayCutout?.let { cutout ->
                 insetL = cutout.safeInsetLeft.toFloat()
                 insetT = cutout.safeInsetTop.toFloat()
                 insetR = cutout.safeInsetRight.toFloat()
                 insetB = cutout.safeInsetBottom.toFloat()
             }
         }
-        layout.compute(w.toFloat(), h.toFloat(), density, insetL, insetT, insetR, insetB)
-    }
-
-    override fun onApplyWindowInsets(insets: android.view.WindowInsets): android.view.WindowInsets {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && width > 0 && height > 0) {
-            insets.displayCutout?.let { cutout ->
-                layout.compute(
-                    width.toFloat(),
-                    height.toFloat(),
-                    density,
-                    cutout.safeInsetLeft.toFloat(),
-                    cutout.safeInsetTop.toFloat(),
-                    cutout.safeInsetRight.toFloat(),
-                    cutout.safeInsetBottom.toFloat(),
-                )
-            }
-        }
-        return super.onApplyWindowInsets(insets)
+        layout.compute(profile, width.toFloat(), height.toFloat(), density, insetL, insetT, insetR, insetB)
+        layout.rebuildHitOrder(state.gtaMode)
     }
 
     @SuppressLint("ClickableViewAccessibility")
